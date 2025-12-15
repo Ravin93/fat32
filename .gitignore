@@ -1,0 +1,14 @@
+# Build
+target/
+
+# Fichiers temporaires / IDE
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Fichiers de tests générés par macOS ou outils
+fat32-lib/tests/data/*.dmg
+
+# (On garde simple_fat32.img dans le repo pour que le prof ait la même image que toi)

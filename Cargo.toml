@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "fat32-lib",
+    "fat32-cli",
+]
+resolver = "2"

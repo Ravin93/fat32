@@ -1,0 +1,7 @@
+[package]
+name = "fat32-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fat32-lib = { path = "../fat32-lib" }
