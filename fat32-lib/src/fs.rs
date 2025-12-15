@@ -1,12 +1,11 @@
+extern crate alloc;
+use log::info;
 use alloc::vec::Vec;
-use crate::bpb::read_from_device;
 use alloc::vec;
 use alloc::string::{String, ToString};
-use log::info;
-use crate::bpb::Bpb;
-use crate::device::{BlockDevice, DeviceError};
-use crate::path::{parse_path, normalize_path, file_name};
 
+use crate::bpb::{Bpb, read_from_device};
+use crate::device::{BlockDevice, DeviceError};
 
 #[derive(Debug)]
 pub enum FsError {
@@ -26,67 +25,20 @@ pub struct Fat<'a, D: BlockDevice> {
 impl<'a, D: BlockDevice> Fat<'a, D> {
     pub fn new(dev: &'a D) -> Result<Self, FsError> {
         let bpb = read_from_device(dev).map_err(FsError::Device)?;
-        let root = bpb.root_cluster;
-        Ok(Fat {
+        Ok(Self {
             dev,
+            current_dir_cluster: bpb.root_cluster,
             bpb,
-            current_dir_cluster: root,
         })
-}
-
-
-    fn find_file_entry(&self, path: &str) -> Result<(u32, bool, u32), FsError> {
-        let cluster = if path == "/" {
-            self.bpb.root_cluster
-        } else {
-            self.current_dir_cluster
-        };
-
-        let mut current_cluster = cluster;
-
-        loop {
-            let entries = self.read_cluster(current_cluster)?;
-
-            for entry in entries.chunks(32) {
-                if entry[0] == 0x00 {
-                    return Err(FsError::NotFound);
-                }
-                if entry[0] == 0xE5 || entry[11] == 0x0F {
-                    continue;
-                }
-
-                let name_bytes = &entry[0..11];
-                let raw_name = String::from_utf8_lossy(name_bytes).into_owned();
-                let name = raw_name.trim();
-
-                info!("Checking entry name: '{}'", name);
-
-                if name.eq_ignore_ascii_case(path) {
-                    let cluster_low = u16::from_le_bytes([entry[26], entry[27]]) as u32;
-                    let cluster_high = u16::from_le_bytes([entry[20], entry[21]]) as u32;
-                    let start_cluster = (cluster_high << 16) | cluster_low;
-                    let is_dir = (entry[11] & 0x10) != 0;
-                    let size = u32::from_le_bytes([
-                        entry[28], entry[29], entry[30], entry[31],
-                    ]);
-                    return Ok((start_cluster, is_dir, size));
-                }
-            }
-
-            match self.get_next_cluster(current_cluster)? {
-                Some(next) => current_cluster = next,
-                None => break,
-            }
-        }
-
-        Err(FsError::NotFound)
     }
-
-    
 
     pub fn current_dir_cluster(&self) -> u32 {
         self.current_dir_cluster
     }
+
+    /* =========================
+     *  CD / LS
+     * ========================= */
 
     pub fn cd_path(&mut self, path: &str) -> Result<(), FsError> {
         if path.is_empty() || path == "." {
@@ -102,91 +54,148 @@ impl<'a, D: BlockDevice> Fat<'a, D> {
             return Err(FsError::NotFound);
         }
 
-        let (entry_cluster, is_dir) = self.find_entry_in_dir(self.current_dir_cluster, path)?;
+        let (cluster, is_dir) =
+            self.find_entry_in_dir(self.current_dir_cluster, path)?;
 
         if !is_dir {
             return Err(FsError::NotADirectory);
         }
 
-        self.current_dir_cluster = entry_cluster;
+        self.current_dir_cluster = cluster;
         Ok(())
     }
 
     pub fn ls_path(&self, path: &str) -> Result<Vec<String>, FsError> {
-        let start_cluster = if path.is_empty() || path == "." {
+        let cluster = if path.is_empty() || path == "." {
             self.current_dir_cluster
         } else if path == "/" {
             self.bpb.root_cluster
         } else if !path.contains('/') {
-            let (entry_cluster, is_dir) = self.find_entry_in_dir(self.current_dir_cluster, path)?;
-
+            let (c, is_dir) =
+                self.find_entry_in_dir(self.current_dir_cluster, path)?;
             if !is_dir {
                 return Err(FsError::NotADirectory);
             }
-
-            entry_cluster
+            c
         } else {
             return Err(FsError::NotFound);
         };
 
-        let names = self.read_dir_names(start_cluster)?;
-        Ok(names)
+        self.read_dir_names(cluster)
     }
 
-    pub fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
-        let (cluster, is_dir, file_size) = self.find_file_entry(path)?;
-    
+    /* =========================
+     *  READ FILE
+     * ========================= */
+
+    pub fn read_file(&self, name: &str) -> Result<Vec<u8>, FsError> {
+        let (start_cluster, is_dir, size) =
+            self.find_file_entry(name)?;
+
         if is_dir {
             return Err(FsError::NotAFile);
         }
-    
+
         let mut data = Vec::new();
-        let mut current_cluster = cluster;
-    
-        while let Some(cluster) = Some(current_cluster) {
+        let mut cluster = start_cluster;
+
+        loop {
             let mut chunk = self.read_cluster(cluster)?;
-    
             data.append(&mut chunk);
+
+            match self.get_next_cluster(cluster)? {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+
+        data.truncate(size as usize);
+        Ok(data)
+    }
+
+    /* =========================
+     *  DIRECTORY HELPERS
+     * ========================= */
+
+     fn find_file_entry(
+        &self,
+        name: &str,
+    ) -> Result<(u32, bool, u32), FsError> {
+        // Gestion chemin absolu simple : "/FILE.TXT"
+        let (mut cluster, target_name) = if name.starts_with('/') {
+            if name == "/" {
+                return Err(FsError::NotAFile);
+            }
+            (self.bpb.root_cluster, &name[1..])
+        } else {
+            (self.current_dir_cluster, name)
+        };
+    
+        loop {
+            let buf = self.read_cluster(cluster)?;
+    
+            for entry in buf.chunks(32) {
+                if entry[0] == 0x00 {
+                    return Err(FsError::NotFound);
+                }
+                if entry[0] == 0xE5 || entry[11] == 0x0F {
+                    continue;
+                }
+    
+                let short = short_name_to_string(entry);
+                log::info!("ENTRY: {:?}", short);
+
+                if short.eq_ignore_ascii_case(target_name) {
+                    let lo = u16::from_le_bytes([entry[26], entry[27]]) as u32;
+                    let hi = u16::from_le_bytes([entry[20], entry[21]]) as u32;
+                    let start = (hi << 16) | lo;
+                    let is_dir = entry[11] & 0x10 != 0;
+                    let size = u32::from_le_bytes([
+                        entry[28], entry[29], entry[30], entry[31],
+                    ]);
+                    info!("MATCH FOUND: {:?} == {:?}", short, target_name);
+                    return Ok((start, is_dir, size));
+                }
+            }
     
             match self.get_next_cluster(cluster)? {
-                Some(next) => current_cluster = next,
+                Some(n) => cluster = n,
                 None => break,
             }
         }
     
-        // Tronquer à la taille réelle du fichier (dans l'entrée FAT)
-        data.truncate(file_size as usize);
-        Ok(data)
+        Err(FsError::NotFound)
     }
 
-    fn find_entry_in_dir(&self, dir_cluster: u32, name: &str) -> Result<(u32, bool), FsError> {
+    fn find_entry_in_dir(
+        &self,
+        dir_cluster: u32,
+        name: &str,
+    ) -> Result<(u32, bool), FsError> {
         let mut cluster = dir_cluster;
 
         loop {
-            let entries = self.read_cluster(cluster)?;
+            let buf = self.read_cluster(cluster)?;
 
-            for entry in entries.chunks(32) {
+            for entry in buf.chunks(32) {
                 if entry[0] == 0x00 {
-                    break;
+                    return Err(FsError::NotFound);
                 }
                 if entry[0] == 0xE5 || entry[11] == 0x0F {
                     continue;
                 }
 
-                let entry_name_raw = &entry[0..11];
-                let entry_name = String::from_utf8_lossy(entry_name_raw).trim().to_string();
-
-                if entry_name.eq_ignore_ascii_case(name) {
-                    let cluster_low = u16::from_le_bytes([entry[26], entry[27]]) as u32;
-                    let cluster_high = u16::from_le_bytes([entry[20], entry[21]]) as u32;
-                    let start_cluster = (cluster_high << 16) | cluster_low;
-                    let is_dir = (entry[11] & 0x10) != 0;
-                    return Ok((start_cluster, is_dir));
+                if matches_short_name(entry, name) {
+                    let lo = u16::from_le_bytes([entry[26], entry[27]]) as u32;
+                    let hi = u16::from_le_bytes([entry[20], entry[21]]) as u32;
+                    let start = (hi << 16) | lo;
+                    let is_dir = entry[11] & 0x10 != 0;
+                    return Ok((start, is_dir));
                 }
             }
 
             match self.get_next_cluster(cluster)? {
-                Some(next) => cluster = next,
+                Some(n) => cluster = n,
                 None => break,
             }
         }
@@ -199,31 +208,24 @@ impl<'a, D: BlockDevice> Fat<'a, D> {
         let mut cluster = dir_cluster;
 
         loop {
-            let entries = self.read_cluster(cluster)?;
-            let mut end_of_dir = false;
+            let buf = self.read_cluster(cluster)?;
 
-            for entry in entries.chunks(32) {
+            for entry in buf.chunks(32) {
                 if entry[0] == 0x00 {
-                    end_of_dir = true;
-                    break;
+                    return Ok(names);
                 }
                 if entry[0] == 0xE5 || entry[11] == 0x0F {
                     continue;
                 }
 
-                let name_bytes = &entry[0..11];
-                let name = String::from_utf8_lossy(name_bytes).trim_end().to_string();
+                let name = short_name_to_string(entry);
                 if !name.is_empty() {
                     names.push(name);
                 }
             }
 
-            if end_of_dir {
-                break;
-            }
-
             match self.get_next_cluster(cluster)? {
-                Some(next_cluster) => cluster = next_cluster,
+                Some(n) => cluster = n,
                 None => break,
             }
         }
@@ -231,15 +233,19 @@ impl<'a, D: BlockDevice> Fat<'a, D> {
         Ok(names)
     }
 
+    /* =========================
+     *  FAT / CLUSTERS
+     * ========================= */
+
     fn get_next_cluster(&self, cluster: u32) -> Result<Option<u32>, FsError> {
         let fat_offset = cluster * 4;
-        let bytes_per_sector = self.bpb.bytes_per_sector as u32;
-        let fat_start_lba = self.bpb.reserved_sector_count as u32;
+        let bps = self.bpb.bytes_per_sector as u32;
+        let fat_start = self.bpb.reserved_sector_count as u32;
 
-        let sector = fat_start_lba + (fat_offset / bytes_per_sector);
-        let offset = (fat_offset % bytes_per_sector) as usize;
+        let sector = fat_start + fat_offset / bps;
+        let offset = (fat_offset % bps) as usize;
 
-        let mut buf = vec![0u8; bytes_per_sector as usize];
+        let mut buf = vec![0u8; bps as usize];
         self.dev
             .read_sectors(sector as u64, 1, &mut buf)
             .map_err(FsError::Device)?;
@@ -252,36 +258,58 @@ impl<'a, D: BlockDevice> Fat<'a, D> {
         ]);
 
         match entry {
-            0x0000_0000 => Err(FsError::NotFound),
-            0x0FFF_FFF7 => Err(FsError::NotFound),
             0x0FFF_FFF8..=0x0FFF_FFFF => Ok(None),
-            next => Ok(Some(next)),
+            0 => Err(FsError::NotFound),
+            v => Ok(Some(v)),
         }
     }
 
     fn read_cluster(&self, cluster: u32) -> Result<Vec<u8>, FsError> {
-        let sectors_per_cluster = self.bpb.sectors_per_cluster as u32;
-        let bytes_per_sector = self.bpb.bytes_per_sector as usize;
-        let cluster_size = sectors_per_cluster * bytes_per_sector as u32;
+        let spc = self.bpb.sectors_per_cluster as u32;
+        let bps = self.bpb.bytes_per_sector as usize;
 
-        let mut buffer = vec![0u8; cluster_size as usize];
-        let first_sector = self.first_sector_of_cluster(cluster);
+        let mut buf = vec![0u8; (spc as usize) * bps];
+        let first = self.first_sector_of_cluster(cluster);
 
-        for i in 0..sectors_per_cluster {
-            let sector_index = first_sector + i;
-            let offset = (i * bytes_per_sector as u32) as usize;
-
+        for i in 0..spc {
+            let off = (i as usize) * bps;
             self.dev
-                .read_sectors(sector_index as u64, 1, &mut buffer[offset..offset + bytes_per_sector])
+                .read_sectors(
+                    (first + i) as u64,
+                    1,
+                    &mut buf[off..off + bps],
+                )
                 .map_err(FsError::Device)?;
         }
 
-        Ok(buffer)
+        Ok(buf)
     }
 
     fn first_sector_of_cluster(&self, cluster: u32) -> u32 {
         let data_start = self.bpb.reserved_sector_count as u32
-            + (self.bpb.num_fats as u32 * self.bpb.sector_per_fat);
-        data_start + ((cluster - 2) * self.bpb.sectors_per_cluster as u32)
+            + self.bpb.num_fats as u32 * self.bpb.sector_per_fat;
+        data_start + (cluster - 2) * self.bpb.sectors_per_cluster as u32
+    }
+}
+
+/* =========================
+ *  NAME HELPERS
+ * ========================= */
+
+fn matches_short_name(entry: &[u8], target: &str) -> bool {
+    short_name_to_string(entry).eq_ignore_ascii_case(target)
+}
+
+fn short_name_to_string(entry: &[u8]) -> String {
+    let name_cow = alloc::string::String::from_utf8_lossy(&entry[0..8]);
+    let ext_cow  = alloc::string::String::from_utf8_lossy(&entry[8..11]);
+
+    let name = name_cow.trim_end();
+    let ext  = ext_cow.trim_end();
+
+    if ext.is_empty() {
+        name.to_string()
+    } else {
+        alloc::format!("{}.{}", name, ext)
     }
 }

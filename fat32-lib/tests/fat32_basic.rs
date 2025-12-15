@@ -90,11 +90,12 @@ fn test_cd_and_ls_subdir() {
 
 #[test]
 fn test_read_file_simple() {
+    let _ = env_logger::builder().is_test(true).try_init();
     let fs = make_fs();
 
     // au lieu de "README.TXT"
-    let data = fs.read_file("README   TXT").expect("read_file failed");
-
+    let data = fs.read_file("README.TXT").expect("read_file failed");
+    
     let content = String::from_utf8_lossy(&data);
     assert!(content.contains("Hello from FAT32 root"));
 }
