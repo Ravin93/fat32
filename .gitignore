@@ -12,3 +12,5 @@ target/
 fat32-lib/tests/data/*.dmg
 
 # (On garde simple_fat32.img dans le repo pour que le prof ait la même image que toi)
+fat32-ravin.bundle
+
