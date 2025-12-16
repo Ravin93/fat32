@@ -167,6 +167,13 @@ Hello from FAT32 root
 $ cargo run -p fat32-cli -- cat /DIR1/FILE1.TXT
 Inside DIR1
 
+(base) ravin@MacBook-Air-de-Ravin data % cargo run -p fat32-cli -- mkdir TESTDIR
+(base) ravin@MacBook-Air-de-Ravin data % cargo run -p fat32-cli -- ls /
+SIMPLEFS
+DIR3.
+DIR1.
+README.TXT
+TESTDIR
 
 ⸻
 
@@ -185,3 +192,4 @@ cargo run -p fat32-cli -- ls /
 cargo run -p fat32-cli -- ls /DIR1
 cargo run -p fat32-cli -- cat /README.TXT
 cargo run -p fat32-cli -- cat /DIR1/FILE1.TXT
+cargo run -p fat32-cli -- mkdir NOUVEAU_DIR

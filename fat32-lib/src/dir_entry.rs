@@ -1,6 +1,7 @@
 use alloc::string::String;
 use alloc::format;
 use alloc::string::ToString;
+use crate::fs::FsError;
 
 #[derive(Debug)]
 pub struct DirEntry {
@@ -65,4 +66,38 @@ fn parse_short_name(raw: &[u8]) -> String {
     } else {
         format!("{}.{}", name_str, ext_str)
     }
+}
+
+pub fn make_short_name(name: &str) -> Result<[u8; 11], FsError> {
+    let mut out = [b' '; 11];
+
+    let name = name.trim();
+
+    if name.is_empty() {
+        return Err(FsError::NotFound);
+    }
+
+    let mut parts = name.splitn(2, '.');
+    let base = parts.next().unwrap();
+    let ext  = parts.next();
+
+    if base.len() > 8 {
+        return Err(FsError::NotFound);
+    }
+
+    for (i, b) in base.bytes().enumerate() {
+        out[i] = b.to_ascii_uppercase();
+    }
+
+    if let Some(ext) = ext {
+        if ext.len() > 3 {
+            return Err(FsError::NotFound);
+        }
+
+        for (i, b) in ext.bytes().enumerate() {
+            out[8 + i] = b.to_ascii_uppercase();
+        }
+    }
+
+    Ok(out)
 }

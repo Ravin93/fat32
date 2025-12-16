@@ -14,3 +14,7 @@ pub trait BlockDevice {
     fn read_sectors(&self, lba: u64, count: usize, buf: &mut [u8])
         -> Result<(), DeviceError>;
 }
+
+pub trait BlockDeviceWrite {
+    fn write_sector(&self, lba: u64, buf: &[u8]) -> Result<(), DeviceError>;
+}
